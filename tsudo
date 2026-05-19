@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (($# == 0)); then
+  printf 'Usage: tsudo command [args...]\n' >&2
+  exit 2
+fi
+
+quote_command() {
+  local out="" part
+  for part in "$@"; do
+    printf -v part '%q' "$part"
+    out+="$part "
+  done
+  printf '%s\n' "${out% }"
+}
+
+cmd="$(quote_command "$@")"
+prompt_cmd="$cmd"
+if ((${#prompt_cmd} > 180)); then
+  prompt_cmd="${prompt_cmd:0:177}..."
+fi
+
+printf 'sudo approving: %s\n' "$cmd" >&2
+exec sudo -p "Password for sudo command '$prompt_cmd': " "$@"

@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${0##*/}"
+sudo_local="/etc/pam.d/sudo_local"
+sudo_local_template="/etc/pam.d/sudo_local.template"
+tid_line="auth       sufficient     pam_tid.so"
+
+usage() {
+  cat <<EOF
+Usage:
+  $name enable [--install-reattach] [--no-reattach] [--no-ignore-ard]
+  $name status
+  $name test
+  $name disable-ignore-ard
+
+Commands:
+  enable              Enable Touch ID for sudo and apply the ignoreArd workaround.
+  status              Show sudo Touch ID, pam-reattach, and ignoreArd status.
+  test                Clear sudo auth and request a fresh sudo authentication.
+  disable-ignore-ard  Remove the current user's ignoreArd workaround.
+
+Options:
+  --install-reattach  Install pam-reattach with Homebrew if it is missing.
+  --no-reattach       Do not add pam-reattach to sudo_local.
+  --no-ignore-ard     Do not set the current user's ignoreArd workaround.
+EOF
+}
+
+die() {
+  printf '%s: %s\n' "$name" "$*" >&2
+  exit 1
+}
+
+need_macos() {
+  [[ "$(uname -s)" == "Darwin" ]] || die "this utility only supports macOS"
+}
+
+find_reattach() {
+  local p
+  for p in /opt/homebrew/lib/pam/pam_reattach.so /usr/local/lib/pam/pam_reattach.so; do
+    [[ -r "$p" ]] && { printf '%s\n' "$p"; return 0; }
+  done
+  return 1
+}
+
+install_reattach() {
+  command -v brew >/dev/null 2>&1 || die "Homebrew is required for --install-reattach"
+  brew install pam-reattach
+}
+
+make_source_file() {
+  local source="$1"
+
+  if [[ -f "$sudo_local" ]]; then
+    cp "$sudo_local" "$source"
+  elif [[ -f "$sudo_local_template" ]]; then
+    cp "$sudo_local_template" "$source"
+  else
+    cat >"$source" <<EOF
+# sudo_local: local config file which survives system update and is included for sudo
+# uncomment following line to enable Touch ID for sudo
+#auth       sufficient     pam_tid.so
+EOF
+  fi
+}
+
+render_sudo_local() {
+  local source="$1"
+  local target="$2"
+  local reattach_path="${3:-}"
+  local reattach_line=""
+
+  if [[ -n "$reattach_path" ]]; then
+    reattach_line="auth       optional       $reattach_path ignore_ssh"
+  fi
+
+  awk -v reattach_line="$reattach_line" -v tid_line="$tid_line" '
+    function insert_lines() {
+      if (!inserted) {
+        if (reattach_line != "") print reattach_line
+        print tid_line
+        inserted = 1
+      }
+    }
+    /^[[:space:]]*#?[[:space:]]*auth[[:space:]]+.*pam_tid\.so[[:space:]]*$/ { next }
+    /pam_reattach\.so/ { next }
+    {
+      if (!inserted && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*$/) insert_lines()
+      print
+    }
+    END { insert_lines() }
+  ' "$source" >"$target"
+}
+
+enable() {
+  need_macos
+
+  local install_reattach_flag=0
+  local use_reattach=1
+  local set_ignore_ard=1
+
+  while (($#)); do
+    case "$1" in
+      --install-reattach) install_reattach_flag=1 ;;
+      --no-reattach) use_reattach=0 ;;
+      --no-ignore-ard) set_ignore_ard=0 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for enable: $1" ;;
+    esac
+    shift
+  done
+
+  if ! grep -Eq '^[[:space:]]*auth[[:space:]]+include[[:space:]]+sudo_local' /etc/pam.d/sudo; then
+    die "/etc/pam.d/sudo does not include sudo_local; refusing to edit"
+  fi
+
+  local reattach_path=""
+  if ((use_reattach)); then
+    if ! reattach_path="$(find_reattach)"; then
+      if ((install_reattach_flag)); then
+        install_reattach
+        reattach_path="$(find_reattach)" || die "pam-reattach installed, but pam_reattach.so was not found"
+      else
+        printf 'pam-reattach not found; continuing without tmux/zellij/session reattach support.\n' >&2
+        printf 'Run again with --install-reattach to install it with Homebrew.\n' >&2
+      fi
+    fi
+  fi
+
+  local source tmp backup
+  source="$(mktemp)"
+  tmp="$(mktemp)"
+  trap 'rm -f "$source" "$tmp"' RETURN
+
+  make_source_file "$source"
+  render_sudo_local "$source" "$tmp" "$reattach_path"
+
+  sudo -v
+  if [[ -e "$sudo_local" ]]; then
+    backup="$sudo_local.backup.$(date +%Y%m%d%H%M%S)"
+    sudo cp -p "$sudo_local" "$backup"
+    printf 'Backup: %s\n' "$backup"
+  fi
+
+  sudo install -o root -g wheel -m 0444 "$tmp" "$sudo_local"
+  printf 'Updated: %s\n' "$sudo_local"
+
+  if ((set_ignore_ard)); then
+    defaults write com.apple.security.authorization ignoreArd -bool TRUE
+    printf 'Set current-user ignoreArd workaround: com.apple.security.authorization ignoreArd = TRUE\n'
+  else
+    printf 'Skipped ignoreArd. Touch ID may fall back to password while the screen is observed or remotely accessible.\n' >&2
+  fi
+}
+
+status() {
+  need_macos
+
+  printf 'macOS: '
+  sw_vers -productVersion
+
+  printf '\nTouch ID state:\n'
+  bioutil -r 2>/dev/null || printf '  bioutil status unavailable\n'
+
+  printf '\nsudo_local:\n'
+  if [[ -f "$sudo_local" ]]; then
+    sed -n '1,80p' "$sudo_local"
+  else
+    printf '  missing\n'
+  fi
+
+  printf '\npam-reattach:\n'
+  find_reattach || printf '  missing\n'
+
+  printf '\nignoreArd current user:\n'
+  defaults read com.apple.security.authorization ignoreArd 2>/dev/null || printf '  unset\n'
+}
+
+test_sudo() {
+  need_macos
+  sudo -K
+  sudo -v
+  printf 'sudo authentication succeeded\n'
+}
+
+disable_ignore_ard() {
+  need_macos
+  defaults delete com.apple.security.authorization ignoreArd 2>/dev/null || true
+  printf 'Removed current-user ignoreArd workaround if it existed.\n'
+}
+
+case "${1:-}" in
+  enable) shift; enable "$@" ;;
+  status) shift; (($# == 0)) || die "status takes no arguments"; status ;;
+  test) shift; (($# == 0)) || die "test takes no arguments"; test_sudo ;;
+  disable-ignore-ard) shift; (($# == 0)) || die "disable-ignore-ard takes no arguments"; disable_ignore_ard ;;
+  -h|--help|"") usage ;;
+  *) die "unknown command: $1" ;;
+esac
